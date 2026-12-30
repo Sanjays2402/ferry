@@ -309,19 +309,20 @@ class Worker:
 
     def _execute(self, task: dict) -> None:
         task_id, name = task["id"], task["task_name"]
+        epoch = task["claim_epoch"]
         broker, events = self.app.broker, self.app.events
         entry = self.app.registry.get(name)
         try:
             # a task that waited past its `expires` deadline never runs
             if is_expired(task):
-                if broker.expire_task(task_id):
+                if broker.expire_task(task_id, claim_epoch=epoch):
                     events.emit("task_expired", {"task_id": task_id, "task_name": name})
                     log.warning("task %s (%s) expired before it started; skipping",
                                 name, task_id[:8])
                 return
             # the task may have been revoked between claim and start
-            if not broker.mark_running(task_id):
-                log.info("task %s (%s) revoked before start; skipping", name, task_id[:8])
+            if not broker.mark_running(task_id, claim_epoch=epoch):
+                log.info("task %s (%s) lost before start; skipping", name, task_id[:8])
                 return
             if entry is None:
                 raise RuntimeError(f"unknown task {name!r} (not registered on this worker)")
@@ -335,7 +336,7 @@ class Worker:
             def run(*a, **kw):
                 # runs in whichever thread executes the task, so the progress
                 # context follows the task even when time limits spawn a thread
-                with task_context(broker, events, task_id, name):
+                with task_context(broker, events, task_id, name, epoch):
                     if is_async:
                         # `async def` tasks get their own event loop in this thread
                         return asyncio.run(_run_async(entry.func, a, kw, soft))
@@ -353,7 +354,8 @@ class Worker:
             )
             elapsed = time.monotonic() - started
             try:
-                broker.ack_done(task_id, result)
+                if not broker.ack_done(task_id, result, claim_epoch=epoch):
+                    return
             except (TypeError, ValueError) as exc:  # raised by the JSON encoder
                 raise ResultNotSerializable(
                     f"task returned a result that cannot be serialized: {exc}"
@@ -369,18 +371,20 @@ class Worker:
             attempts = task["attempts"]
             max_retries = task["max_retries"]
             will_retry = attempts < max_retries and not isinstance(exc, ResultNotSerializable)
-            self._call_hook(entry, "on_failure", task_id, exc, will_retry)
+            retry_at = None
             if will_retry:
                 delay = self._backoff(task, attempts, entry)
                 retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-                broker.ack_failed(task_id, error, retry_at)
+            if broker.ack_failed(task_id, error, retry_at, claim_epoch=epoch) is None:
+                return
+            self._call_hook(entry, "on_failure", task_id, exc, will_retry)
+            if will_retry:
                 events.emit("task_retried", {"task_id": task_id, "task_name": name,
                                              "attempt": attempts + 1, "retry_in": delay})
                 self._call_hook(entry, "on_retry", task_id, exc, attempts + 1, delay)
                 log.warning("task %s (%s) failed (attempt %d/%d), retrying in %.1fs: %s",
                             name, task_id[:8], attempts + 1, max_retries + 1, delay, exc)
             else:
-                broker.ack_failed(task_id, error, None)
                 events.emit("task_dead", {"task_id": task_id, "task_name": name, "error": str(exc)})
                 log.error("task %s (%s) dead after %d attempts: %s",
                           name, task_id[:8], attempts + 1, exc)

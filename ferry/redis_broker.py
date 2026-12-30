@@ -73,11 +73,13 @@ redis.call('HSET', '""" + _PREFIX + """task:' .. tid,
            'status', 'claimed', 'worker_id', worker_id, 'claimed_at', claimed_at)
 redis.call('HINCRBY', '""" + _PREFIX + """counts', 'queued', -1)
 redis.call('HINCRBY', '""" + _PREFIX + """counts', 'claimed', 1)
-return tid
+return redis.call('HGETALL', '""" + _PREFIX + """task:' .. tid)
 """
 
 
 _MARK_RUNNING_LUA = """
+local epoch = redis.call('HGET', KEYS[1], 'claim_epoch') or '0'
+if ARGV[1] ~= '' and ARGV[1] ~= epoch then return 0 end
 if redis.call('HGET', KEYS[1], 'status') == 'claimed' then
   redis.call('HSET', KEYS[1], 'status', 'running')
   redis.call('HINCRBY', '""" + _PREFIX + """counts', 'claimed', -1)
@@ -85,6 +87,49 @@ if redis.call('HGET', KEYS[1], 'status') == 'claimed' then
   return 1
 end
 return 0
+"""
+
+
+_WRITE_LUA = """
+-- Check ownership together with every side effect, including retries and counters.
+local task, counts, finished, dedupe = unpack(KEYS)
+local epoch, action, value, iso, ts = unpack(ARGV)
+local old, current, id, queue, dk = unpack(redis.call('HMGET', task,
+    'status', 'claim_epoch', 'id', 'queue', 'dedupe_key'))
+if (current or '0') ~= epoch then return 0 end
+if action == 'progress' then
+  if old ~= 'running' then return 0 end
+  redis.call('HSET', task, 'progress', value)
+  return 1
+end
+if action == 'expired' then
+  if old ~= 'claimed' then return 0 end
+  redis.call('HSET', task, 'worker_id', '', 'claimed_at', '')
+elseif old ~= 'claimed' and old ~= 'running' then
+  if old ~= 'queued' or action == 'queued' then return 0 end
+end
+
+if action == 'queued' or action == 'dead' then
+  redis.call('HSET', task, 'error', value)
+  if old == 'running' then redis.call('HINCRBY', task, 'claim_epoch', 1) end
+elseif action == 'done' then
+  redis.call('HSET', task, 'result', value)
+end
+if action == 'queued' then
+  redis.call('HINCRBY', task, 'attempts', 1)
+  redis.call('HSET', task, 'eta', ts, 'worker_id', '', 'claimed_at', '', 'progress', '')
+  redis.call('ZADD', '""" + _PREFIX + """delayed:' .. queue, ts, id)
+else
+  redis.call('HSET', task, 'finished_at', iso)
+  if action ~= 'expired' then redis.call('ZADD', finished, ts, id .. ':' .. action) end
+  if dk and dk ~= '' and redis.call('HGET', dedupe, dk) == id then
+    redis.call('HDEL', dedupe, dk)
+  end
+end
+redis.call('HSET', task, 'status', action)
+redis.call('HINCRBY', counts, old, -1)
+redis.call('HINCRBY', counts, action, 1)
+return 1
 """
 
 
@@ -104,6 +149,7 @@ end
 
 local id, queue, priority, retries, dk = unpack(redis.call('HMGET', task,
     'id', 'queue', 'priority', 'max_retries', 'dedupe_key'))
+redis.call('HINCRBY', task, 'claim_epoch', 1)
 local next_status = 'queued'
 if status == 'running' then
   redis.call('HSET', task, 'error', 'worker disappeared during execution')
@@ -162,6 +208,7 @@ class RedisBroker:
         self._chord_done = self._r.register_script(_CHORD_DONE_LUA)
         self._mark_running = self._r.register_script(_MARK_RUNNING_LUA)
         self._recover = self._r.register_script(_RECOVER_LUA)
+        self._write = self._r.register_script(_WRITE_LUA)
 
     # -- key helpers -----------------------------------------------------------
     def _k(self, *parts: str) -> str:
@@ -264,39 +311,52 @@ class RedisBroker:
             cfg = rate_cfg.get(queue)
             if cfg:
                 per_sec = float(cfg.split("|", 1)[0])
-            task_id = self._claim(
+            fields = self._claim(
                 keys=[self._k("q", queue), self._k("delayed", queue),
                       self._k("ratelimit", queue)],
                 args=[now, worker_id, _utcnow(), per_sec, max(1.0, per_sec)],
             )
-            if task_id:
-                return self.get_task(task_id)
+            if fields:
+                # Reading the hash later could pick up a replacement's claim.
+                pairs = iter(fields)
+                return self._normalize(dict(zip(pairs, pairs, strict=True)))
         return None
 
-    def mark_running(self, task_id: str) -> bool:
+    def mark_running(self, task_id: str, *, claim_epoch: int | None = None) -> bool:
         """Move a claimed task to running. Returns False if the task is no
         longer claimed (e.g. revoked between claim and start)."""
-        return bool(self._mark_running(keys=[self._k("task", task_id)]))
+        return bool(self._mark_running(
+            keys=[self._k("task", task_id)], args=["" if claim_epoch is None else claim_epoch]
+        ))
 
     def revoke(self, task_id: str) -> bool:
         """Cancel a task that hasn't started yet. Returns False if it already
         started, finished, or doesn't exist."""
         return self._end_pending(task_id, "revoked")
 
-    def expire_task(self, task_id: str) -> bool:
+    def expire_task(self, task_id: str, *, claim_epoch: int | None = None) -> bool:
         """Move a task that outlived its ``expires`` deadline to the terminal
         ``expired`` state. Returns False if it already started or finished."""
+        if claim_epoch is not None:
+            return self._write_claim(task_id, claim_epoch, "expired", "")
         return self._end_pending(task_id, "expired", record_finished=False)
 
-    def set_progress(self, task_id: str, progress: dict) -> bool:
-        """Record a running task's progress. Returns False if it isn't running."""
+    def _write_claim(
+        self, task_id: str, epoch: int, action: str, value: str, retry_at: datetime | None = None
+    ) -> bool:
+        now = datetime.now(timezone.utc)
+        ts = retry_at.astimezone(timezone.utc).timestamp() if retry_at else now.timestamp()
+        return bool(self._write(
+            keys=[self._k("task", task_id), self._k("counts"),
+                  self._k("finished"), self._k("dedupe")],
+            args=[epoch, action, value, now.isoformat(), ts],
+        ))
+
+    def set_progress(self, task_id: str, progress: dict, *, claim_epoch: int = 0) -> bool:
+        """Record progress only while this execution still owns the task."""
         from .serialization import dumps
 
-        key = self._k("task", task_id)
-        if self._r.hget(key, "status") != "running":
-            return False
-        self._r.hset(key, "progress", dumps(progress))
-        return True
+        return self._write_claim(task_id, claim_epoch, "progress", dumps(progress))
 
     def _end_pending(self, task_id: str, status: str, record_finished: bool = True) -> bool:
         """Move a queued/claimed task to a terminal ``status`` without running it."""
@@ -334,50 +394,20 @@ class RedisBroker:
         pipe.execute()
         return prev
 
-    def ack_done(self, task_id: str, result) -> None:
+    def ack_done(self, task_id: str, result, *, claim_epoch: int = 0) -> bool:
+        """Return False if recovery or a previous ack already won."""
         from .serialization import dumps
 
-        key = self._k("task", task_id)
-        dk = self._r.hget(key, "dedupe_key")
-        pipe = self._r.pipeline()
-        pipe.hset(key, mapping={"result": dumps(result), "finished_at": _utcnow()})
-        if dk:
-            # dedupe only collapses pending duplicates; a finished task frees its key
-            pipe.hdel(self._k("dedupe"), dk)
-        pipe.execute()
-        self._set_status(task_id, "done")
-        self._r.zadd(self._k("finished"), {f"{task_id}:done": time.time()})
+        return self._write_claim(task_id, claim_epoch, "done", dumps(result))
 
-    def ack_failed(self, task_id: str, error: str, retry_at: datetime | None) -> bool:
-        task = self.get_task(task_id)
-        if task is None:
-            return False
-        if retry_at is None:
-            key = self._k("task", task_id)
-            dk = self._r.hget(key, "dedupe_key")
-            pipe = self._r.pipeline()
-            pipe.hset(key, mapping={"error": error, "finished_at": _utcnow()})
-            if dk:
-                pipe.hdel(self._k("dedupe"), dk)
-            pipe.execute()
-            self._set_status(task_id, "dead")
-            self._r.zadd(self._k("finished"), {f"{task_id}:dead": time.time()})
-            return False
-        eta_ts = retry_at.astimezone(timezone.utc).timestamp()
-        self._r.hset(
-            self._k("task", task_id),
-            mapping={
-                "attempts": int(task["attempts"]) + 1,
-                "error": error,
-                "eta": eta_ts,
-                "worker_id": "",
-                "claimed_at": "",
-                "progress": "",
-            },
-        )
-        self._set_status(task_id, "queued")
-        self._r.zadd(self._k("delayed", task["queue"]), {task_id: eta_ts})
-        return True
+    def ack_failed(
+        self, task_id: str, error: str, retry_at: datetime | None, *, claim_epoch: int = 0
+    ) -> bool | None:
+        """Return True for retry, False for dead, or None for a lost claim."""
+        action = "queued" if retry_at is not None else "dead"
+        if not self._write_claim(task_id, claim_epoch, action, error, retry_at):
+            return None
+        return retry_at is not None
 
     def requeue_stale_claims(self, older_than_seconds: float = 120.0) -> int:
         now = datetime.now(timezone.utc)
@@ -538,6 +568,7 @@ class RedisBroker:
         """Convert a raw task hash into the typed dict the rest of Ferry expects."""
         t["priority"] = int(t["priority"])
         t["attempts"] = int(t["attempts"])
+        t["claim_epoch"] = int(t.get("claim_epoch", 0))
         t["max_retries"] = int(t["max_retries"])
         ci = t.get("chord_index")
         t["chord_index"] = int(ci) if ci not in (None, "") else None

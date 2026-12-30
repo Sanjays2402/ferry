@@ -77,6 +77,16 @@ ferry dashboard --broker sqlite:///ferry.db # terminal 3
 | Control | Per-queue rate limits, `dedupe_key` collapsing, `ferry pause/resume/retry-dead/revoke/stats/tasks/inspect` |
 | Progress | `update_progress()` inside a task, live progress bars in the dashboard |
 
+When a worker loses its claim, Ferry ignores its late progress, results and failures.
+Only the worker whose result was accepted can start the next step in a chain.
+Keep external side effects idempotent, since the original task may still run.
+If you use the broker directly, pass `claim_epoch=task["claim_epoch"]` from
+`claim()` to `mark_running`, `expire_task`, `set_progress`, `ack_done` and
+`ack_failed`. Unqualified progress and acknowledgements target the initial
+execution only. For compatibility, omitting the epoch on `mark_running` or
+`expire_task` acts on the current task by ID, regardless of who claimed it.
+The built-in worker always passes the epoch.
+
 ## Usage
 
 Retries, scheduling, and hooks in one place:
