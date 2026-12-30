@@ -392,18 +392,25 @@ class SQLiteBroker:
         return True
 
     def requeue_stale_claims(self, older_than_seconds: float = 120.0) -> int:
-        """Return tasks claimed by workers that stopped heartbeating to the queue."""
+        """Recover stale claims, charging only started tasks against their retry budget."""
         from datetime import timedelta
 
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_seconds)).isoformat()
         cur = self._connect().execute(
-            """UPDATE ferry_tasks SET status='queued', worker_id=NULL, claimed_at=NULL
+            """UPDATE ferry_tasks SET
+                 status=CASE WHEN status='running' AND attempts >= max_retries
+                             THEN 'dead' ELSE 'queued' END,
+                 finished_at=CASE WHEN status='running' AND attempts >= max_retries THEN ? END,
+                 attempts=attempts + (status='running'),
+                 error=CASE WHEN status='running' THEN 'worker disappeared during execution'
+                            ELSE error END,
+                 worker_id=NULL, claimed_at=NULL, progress=NULL
                WHERE status IN ('claimed','running')
                  AND (claimed_at IS NULL OR claimed_at < ?)
                  AND (worker_id IS NULL OR worker_id NOT IN
                       (SELECT worker_id FROM ferry_workers WHERE last_beat >= ?))
                RETURNING id""",
-            (cutoff, cutoff),
+            (_utcnow(), cutoff, cutoff),
         )
         n = len(cur.fetchall())
         self._connect().commit()
