@@ -88,6 +88,46 @@ return 0
 """
 
 
+_RECOVER_LUA = """
+-- Check the current claim and heartbeat together with the state transition.
+local task, workers, counts, finished, dedupe, seq = unpack(KEYS)
+local status, claimed, worker = unpack(redis.call('HMGET', task,
+    'status', 'claimed_at', 'worker_id'))
+if status ~= 'claimed' and status ~= 'running' then return 0 end
+if claimed and claimed >= ARGV[1] then return 0 end
+local heartbeat = worker and redis.call('HGET', workers, worker)
+if heartbeat then
+  local ok, beat = pcall(cjson.decode, heartbeat)
+  if ok and type(beat) == 'table' and tonumber(beat.ts)
+     and tonumber(beat.ts) >= tonumber(ARGV[2]) then return 0 end
+end
+
+local id, queue, priority, retries, dk = unpack(redis.call('HMGET', task,
+    'id', 'queue', 'priority', 'max_retries', 'dedupe_key'))
+local next_status = 'queued'
+if status == 'running' then
+  redis.call('HSET', task, 'error', 'worker disappeared during execution')
+  if redis.call('HINCRBY', task, 'attempts', 1) > tonumber(retries) then
+    next_status = 'dead'
+  end
+end
+if next_status == 'dead' then
+  redis.call('HSET', task, 'finished_at', ARGV[3])
+  redis.call('ZADD', finished, ARGV[4], id .. ':dead')
+  if dk and dk ~= '' and redis.call('HGET', dedupe, dk) == id then
+    redis.call('HDEL', dedupe, dk)
+  end
+else
+  local member = string.format('%020d', redis.call('INCR', seq)) .. ':' .. id
+  redis.call('ZADD', '""" + _PREFIX + """q:' .. queue, -tonumber(priority), member)
+end
+redis.call('HSET', task, 'status', next_status, 'worker_id', '', 'claimed_at', '', 'progress', '')
+redis.call('HINCRBY', counts, status, -1)
+redis.call('HINCRBY', counts, next_status, 1)
+return 1
+"""
+
+
 _CHORD_DONE_LUA = """
 local rem = redis.call('HINCRBY', KEYS[1], 'remaining', -1)
 if rem == 0 then
@@ -121,6 +161,7 @@ class RedisBroker:
         self._claim = self._r.register_script(_CLAIM_LUA)
         self._chord_done = self._r.register_script(_CHORD_DONE_LUA)
         self._mark_running = self._r.register_script(_MARK_RUNNING_LUA)
+        self._recover = self._r.register_script(_RECOVER_LUA)
 
     # -- key helpers -----------------------------------------------------------
     def _k(self, *parts: str) -> str:
@@ -339,31 +380,16 @@ class RedisBroker:
         return True
 
     def requeue_stale_claims(self, older_than_seconds: float = 120.0) -> int:
-        # Redis-side: tasks claimed by workers with no recent heartbeat go back.
-        # Heartbeats live in the workers hash with a unix timestamp.
-        cutoff = time.time() - older_than_seconds
-        live = set()
-        for worker_id, payload in self._r.hgetall(self._k("workers")).items():
-            try:
-                if json.loads(payload)["ts"] >= cutoff:
-                    live.add(worker_id)
-            except (KeyError, ValueError):
-                pass
-        recovered = 0
-        for key in self._r.scan_iter(match=self._k("task", "*")):
-            t = self._r.hgetall(key)
-            if t.get("status") in ("claimed", "running") and t.get("worker_id") not in live:
-                pipe = self._r.pipeline()
-                pipe.hset(key, mapping={"status": "queued", "worker_id": "", "claimed_at": ""})
-                seq = self._r.incr(self._k("seq"))
-                pipe.zadd(
-                    self._k("q", t["queue"]), {f"{seq:020d}:{t['id']}": -int(t["priority"])}
-                )
-                pipe.hincrby(self._k("counts"), t["status"], -1)
-                pipe.hincrby(self._k("counts"), "queued", 1)
-                pipe.execute()
-                recovered += 1
-        return recovered
+        now = datetime.now(timezone.utc)
+        cutoff = now.timestamp() - older_than_seconds
+        # Claimed times use ISO strings, but heartbeat timestamps are Unix seconds.
+        args = [datetime.fromtimestamp(cutoff, timezone.utc).isoformat(), cutoff,
+                now.isoformat(), now.timestamp()]
+        keys = [self._k(k) for k in ("workers", "counts", "finished", "dedupe", "seq")]
+        return sum(
+            self._recover(keys=[key, *keys], args=args)
+            for key in self._r.scan_iter(match=self._k("task", "*"))
+        )
 
     # -- chords --------------------------------------------------------------------
     def chord_init(self, chord_id: str, body_json: str, task_ids_json: str) -> None:

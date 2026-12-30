@@ -200,6 +200,40 @@ def test_beat_expires_results_via_app_ttl(tmp_path):
 
 # -- bulk retry -------------------------------------------------------------------
 
+@pytest.mark.parametrize("max_retries", [0, 2])
+def test_lost_workers_exhaust_retries_only_after_start(any_app, max_retries):
+    broker = any_app.broker
+    tid = broker.enqueue("crasher", max_retries=max_retries)
+    for attempt in range(max_retries + 1):
+        assert broker.claim(["default"], "lost-before-start")["id"] == tid
+        assert broker.requeue_stale_claims(-1) == 1
+        assert broker.get_task(tid)["attempts"] == attempt
+
+        assert broker.claim(["default"], "lost-during-run")["id"] == tid
+        assert broker.mark_running(tid)
+        assert broker.requeue_stale_claims(-1) == 1
+        assert broker.requeue_stale_claims(-1) == 0
+        task = broker.get_task(tid)
+        assert task["attempts"] == attempt + 1
+        assert "worker" in task["error"].lower()
+        assert task["status"] == ("dead" if attempt == max_retries else "queued")
+
+    assert task["finished_at"]
+    assert broker.stats()["tasks"]["dead"] == 1
+    assert broker.claim(["default"], "next") is None
+    assert broker.retry_dead() == 1
+    assert broker.claim(["default"], "next")["attempts"] == 0
+
+
+def test_recovery_leaves_fresh_running_task_alone(any_app):
+    broker = any_app.broker
+    tid = broker.enqueue("job", max_retries=0)
+    broker.claim(["default"], "new-worker")
+    broker.mark_running(tid)
+    assert broker.requeue_stale_claims(60) == 0
+    assert broker.get_task(tid)["status"] == "running"
+
+
 def test_retry_dead(any_app):
     app = any_app
     b = app.broker
