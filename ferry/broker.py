@@ -223,56 +223,59 @@ class SQLiteBroker:
         the same key is still pending (queued/claimed/running), its id is
         returned instead of enqueuing a new task. ``time_limit`` /
         ``soft_time_limit`` bound execution time (seconds; enforced by workers)."""
-        conn = self._connect()
-        if scheduled_id is not None:
-            # periodic tasks: at most one pending instance per schedule slot
-            row = conn.execute(
-                "SELECT id FROM ferry_tasks WHERE scheduled_id = ? "
-                "AND status IN ('queued','claimed','running')",
-                (scheduled_id,),
-            ).fetchone()
-            if row:
-                return row["id"]
-        if dedupe_key is not None:
-            row = conn.execute(
-                "SELECT id FROM ferry_tasks WHERE dedupe_key = ? "
-                "AND status IN ('queued','claimed','running')",
-                (dedupe_key,),
-            ).fetchone()
-            if row:
-                return row["id"]
-        if task_id is None:
-            task_id = uuid.uuid4().hex
-        if chain is not None and not isinstance(chain, str):
-            chain = dumps(chain)
-        conn.execute(
-            """INSERT INTO ferry_tasks
-               (id, queue, task_name, args, kwargs, priority,
-                max_retries, eta, scheduled_id, created_at,
-                chain, chord_id, chord_index, dedupe_key,
-                time_limit, soft_time_limit, expires_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                task_id,
-                queue,
-                task_name,
-                dumps(list(args)),
-                dumps(kwargs or {}),
-                priority,
-                max_retries,
-                eta.astimezone(timezone.utc).isoformat() if eta else None,
-                scheduled_id,
-                _utcnow(),
-                chain,
-                chord_id,
-                chord_index,
-                dedupe_key,
-                time_limit,
-                soft_time_limit,
-                expires.astimezone(timezone.utc).isoformat() if expires else None,
-            ),
-        )
-        conn.commit()
+        with self._connect() as conn:
+            if scheduled_id is not None or dedupe_key is not None:
+                # Reserve the writer before checking for a match, so another producer
+                # cannot insert between the lookup and our insert.
+                conn.execute("BEGIN IMMEDIATE")
+            if scheduled_id is not None:
+                # periodic tasks: at most one pending instance per schedule slot
+                row = conn.execute(
+                    "SELECT id FROM ferry_tasks WHERE scheduled_id = ? "
+                    "AND status IN ('queued','claimed','running')",
+                    (scheduled_id,),
+                ).fetchone()
+                if row:
+                    return row["id"]
+            if dedupe_key is not None:
+                row = conn.execute(
+                    "SELECT id FROM ferry_tasks WHERE dedupe_key = ? "
+                    "AND status IN ('queued','claimed','running')",
+                    (dedupe_key,),
+                ).fetchone()
+                if row:
+                    return row["id"]
+            if task_id is None:
+                task_id = uuid.uuid4().hex
+            if chain is not None and not isinstance(chain, str):
+                chain = dumps(chain)
+            conn.execute(
+                """INSERT INTO ferry_tasks
+                   (id, queue, task_name, args, kwargs, priority,
+                    max_retries, eta, scheduled_id, created_at,
+                    chain, chord_id, chord_index, dedupe_key,
+                    time_limit, soft_time_limit, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    task_id,
+                    queue,
+                    task_name,
+                    dumps(list(args)),
+                    dumps(kwargs or {}),
+                    priority,
+                    max_retries,
+                    eta.astimezone(timezone.utc).isoformat() if eta else None,
+                    scheduled_id,
+                    _utcnow(),
+                    chain,
+                    chord_id,
+                    chord_index,
+                    dedupe_key,
+                    time_limit,
+                    soft_time_limit,
+                    expires.astimezone(timezone.utc).isoformat() if expires else None,
+                ),
+            )
         return task_id
 
     # -- consuming ------------------------------------------------------------

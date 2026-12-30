@@ -1,4 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
+
+import pytest
 
 
 def test_enqueue_and_claim_roundtrip(app):
@@ -75,6 +79,36 @@ def test_scheduled_id_dedup(app):
     assert a == b
     c = app.broker.enqueue("t", [], {}, scheduled_id="nightly@20260914")
     assert c != a
+
+
+@pytest.mark.parametrize("key", ["dedupe_key", "scheduled_id"])
+def test_concurrent_enqueue_returns_one_pending_task(app, key):
+    start = Barrier(8, timeout=10)
+
+    def enqueue():
+        # Open each thread's connection before racing on the same database file.
+        app.broker._connect()
+        try:
+            start.wait()
+            return app.broker.enqueue("mail", **{key: "k1"})
+        finally:
+            app.broker.close()
+
+    with ThreadPoolExecutor(max_workers=start.parties) as pool:
+        futures = [pool.submit(enqueue) for _ in range(start.parties)]
+        ids = {future.result() for future in futures}
+
+    assert len(ids) == 1
+    assert app.broker.stats()["tasks"]["queued"] == 1
+
+
+def test_keyed_enqueue_releases_transaction_on_error_and_duplicate(app):
+    with pytest.raises(TypeError, match="cannot serialize"):
+        app.broker.enqueue("mail", args=(object(),), dedupe_key="k1")
+    assert not app.broker._connect().in_transaction
+    task_id = app.broker.enqueue("mail", dedupe_key="k1")
+    assert app.broker.enqueue("mail", dedupe_key="k1") == task_id
+    assert not app.broker._connect().in_transaction
 
 
 def test_stats_and_throughput(app):
