@@ -174,6 +174,7 @@ class SQLiteBroker:
             "soft_time_limit REAL",
             "expires_at TEXT",
             "progress TEXT",
+            "claim_epoch INTEGER NOT NULL DEFAULT 0",
         ):
             if coldef.split()[0] not in cols:
                 conn.execute(f"ALTER TABLE ferry_tasks ADD COLUMN {coldef}")
@@ -318,13 +319,14 @@ class SQLiteBroker:
         conn.commit()
         return dict(row) if row else None
 
-    def mark_running(self, task_id: str) -> bool:
+    def mark_running(self, task_id: str, *, claim_epoch: int | None = None) -> bool:
         """Move a claimed task to running. Returns False if the task is no
         longer claimed (e.g. it was revoked between claim and start) — the
         worker must then skip execution."""
         cur = self._connect().execute(
-            "UPDATE ferry_tasks SET status='running' WHERE id=? AND status='claimed'",
-            (task_id,),
+            """UPDATE ferry_tasks SET status='running' WHERE id=? AND status='claimed'
+               AND (? IS NULL OR claim_epoch=?)""",
+            (task_id, claim_epoch, claim_epoch),
         )
         self._connect().commit()
         return cur.rowcount > 0
@@ -342,54 +344,62 @@ class SQLiteBroker:
         self._connect().commit()
         return cur.rowcount > 0
 
-    def expire_task(self, task_id: str) -> bool:
+    def expire_task(self, task_id: str, *, claim_epoch: int | None = None) -> bool:
         """Move a task that outlived its ``expires`` deadline to the terminal
         ``expired`` state. Returns False if it already started or finished."""
         cur = self._connect().execute(
             """UPDATE ferry_tasks SET status='expired', finished_at=?,
                    worker_id=NULL, claimed_at=NULL
-               WHERE id=? AND status IN ('queued','claimed')""",
-            (_utcnow(), task_id),
+               WHERE id=? AND status IN ('queued','claimed')
+                 AND (? IS NULL OR (status='claimed' AND claim_epoch=?))""",
+            (_utcnow(), task_id, claim_epoch, claim_epoch),
         )
         self._connect().commit()
         return cur.rowcount > 0
 
-    def set_progress(self, task_id: str, progress: dict) -> bool:
-        """Record a running task's progress (``current``/``total``/``message``).
-        Returns False if the task isn't running."""
+    def set_progress(self, task_id: str, progress: dict, *, claim_epoch: int = 0) -> bool:
+        """Record progress only while this execution still owns the task."""
         cur = self._connect().execute(
-            "UPDATE ferry_tasks SET progress=? WHERE id=? AND status='running'",
-            (dumps(progress), task_id),
+            """UPDATE ferry_tasks SET progress=?
+               WHERE id=? AND status='running' AND claim_epoch=?""",
+            (dumps(progress), task_id, claim_epoch),
         )
         self._connect().commit()
         return cur.rowcount > 0
 
-    def ack_done(self, task_id: str, result) -> None:
-        self._connect().execute(
-            "UPDATE ferry_tasks SET status='done', result=?, finished_at=? WHERE id=?",
-            (dumps(result), _utcnow(), task_id),
+    def ack_done(self, task_id: str, result, *, claim_epoch: int = 0) -> bool:
+        """Return False if recovery or a previous ack already won."""
+        cur = self._connect().execute(
+            """UPDATE ferry_tasks SET status='done', result=?, finished_at=?
+               WHERE id=? AND claim_epoch=? AND status IN ('queued','claimed','running')""",
+            (dumps(result), _utcnow(), task_id, claim_epoch),
         )
         self._connect().commit()
+        return cur.rowcount > 0
 
-    def ack_failed(self, task_id: str, error: str, retry_at: datetime | None) -> bool:
-        """Record a failure. Returns True if the task was requeued for retry."""
+    def ack_failed(
+        self, task_id: str, error: str, retry_at: datetime | None, *, claim_epoch: int = 0
+    ) -> bool | None:
+        """Return True for retry, False for dead, or None for a lost claim."""
         conn = self._connect()
+        # A timed-out task can still have a running thread after a retry.
         if retry_at is None:
-            conn.execute(
-                "UPDATE ferry_tasks SET status='dead', error=?, finished_at=? WHERE id=?",
-                (error, _utcnow(), task_id),
+            cur = conn.execute(
+                """UPDATE ferry_tasks SET status='dead', error=?, finished_at=?,
+                       claim_epoch=claim_epoch + (status='running')
+                   WHERE id=? AND claim_epoch=? AND status IN ('queued','claimed','running')""",
+                (error, _utcnow(), task_id, claim_epoch),
             )
-            conn.commit()
-            return False
-        conn.execute(
-            """UPDATE ferry_tasks
-               SET status='queued', attempts=attempts+1, error=?,
-                   eta=?, worker_id=NULL, claimed_at=NULL, progress=NULL
-               WHERE id=?""",
-            (error, retry_at.astimezone(timezone.utc).isoformat(), task_id),
-        )
+        else:
+            cur = conn.execute(
+                """UPDATE ferry_tasks SET status='queued', attempts=attempts+1, error=?,
+                       eta=?, worker_id=NULL, claimed_at=NULL, progress=NULL,
+                       claim_epoch=claim_epoch + (status='running')
+                   WHERE id=? AND claim_epoch=? AND status IN ('claimed','running')""",
+                (error, retry_at.astimezone(timezone.utc).isoformat(), task_id, claim_epoch),
+            )
         conn.commit()
-        return True
+        return retry_at is not None if cur.rowcount else None
 
     def requeue_stale_claims(self, older_than_seconds: float = 120.0) -> int:
         """Recover stale claims, charging only started tasks against their retry budget."""
@@ -401,7 +411,7 @@ class SQLiteBroker:
                  status=CASE WHEN status='running' AND attempts >= max_retries
                              THEN 'dead' ELSE 'queued' END,
                  finished_at=CASE WHEN status='running' AND attempts >= max_retries THEN ? END,
-                 attempts=attempts + (status='running'),
+                 attempts=attempts + (status='running'), claim_epoch=claim_epoch+1,
                  error=CASE WHEN status='running' THEN 'worker disappeared during execution'
                             ELSE error END,
                  worker_id=NULL, claimed_at=NULL, progress=NULL

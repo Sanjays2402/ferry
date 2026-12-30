@@ -15,10 +15,10 @@ _local = threading.local()
 
 
 @contextmanager
-def task_context(broker, events, task_id: str, task_name: str):
+def task_context(broker, events, task_id: str, task_name: str, claim_epoch: int):
     """Mark the current thread as executing ``task_id`` (worker-internal)."""
     prev = getattr(_local, "ctx", None)
-    _local.ctx = (broker, events, task_id, task_name)
+    _local.ctx = (broker, events, task_id, task_name, claim_epoch)
     try:
         yield
     finally:
@@ -52,7 +52,7 @@ def update_progress(current: float, total: float | None = None, message: str | N
         isinstance(total, bool) or not isinstance(total, (int, float)) or total <= 0
     ):
         raise ValueError("total must be a positive number")
-    broker, events, task_id, task_name = ctx
+    broker, events, task_id, task_name, claim_epoch = ctx
     progress = {
         "current": current,
         "total": total,
@@ -60,6 +60,6 @@ def update_progress(current: float, total: float | None = None, message: str | N
         "message": message,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    if broker.set_progress(task_id, progress):
+    if broker.set_progress(task_id, progress, claim_epoch=claim_epoch):
         events.emit("task_progress", {"task_id": task_id, "task_name": task_name, **progress})
     return progress

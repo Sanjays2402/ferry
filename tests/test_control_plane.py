@@ -234,6 +234,89 @@ def test_recovery_leaves_fresh_running_task_alone(any_app):
     assert broker.get_task(tid)["status"] == "running"
 
 
+def test_recovered_task_rejects_late_writes(any_app):
+    broker = any_app.broker
+    tid = broker.enqueue("job", dedupe_key="one")
+    broker.claim(["default"], "old")
+    broker.mark_running(tid)
+    assert broker.requeue_stale_claims(-1) == 1
+    current = broker.claim(["default"], "new")
+    assert broker.mark_running(tid)
+    before = broker.get_task(tid)
+    # An unqualified acknowledgement from the original worker must fail closed.
+    assert not broker.ack_done(tid, "stale")
+    assert broker.get_task(tid) == before
+    assert not broker.set_progress(tid, {"current": 1})
+    assert broker.ack_failed(tid, "late", None) is None
+    assert broker.ack_failed(tid, "late", datetime.now(timezone.utc)) is None
+    assert broker.get_task(tid) == before
+    assert broker.enqueue("job", dedupe_key="one") == tid
+    assert broker.stats()["tasks"]["running"] == 1
+    assert broker.claim(["default"], "other") is None
+
+    epoch = current["claim_epoch"]
+    assert broker.set_progress(tid, {"current": 2}, claim_epoch=epoch)
+    assert broker.ack_done(tid, "fresh", claim_epoch=epoch)
+    assert not broker.ack_done(tid, "duplicate", claim_epoch=epoch)
+    assert broker.decode_result(broker.get_task(tid)) == "fresh"
+    assert broker.stats()["tasks"]["done"] == 1
+
+
+def test_recovery_before_start_fences_the_old_claim(any_app):
+    broker = any_app.broker
+    tid = broker.enqueue("job")
+    old = broker.claim(["default"], "same")
+    assert broker.requeue_stale_claims(-1) == 1
+    current = broker.claim(["default"], "same")
+    Worker(any_app, worker_id="same")._execute(old)
+    assert broker.get_task(tid)["status"] == "claimed"
+    assert not broker.expire_task(tid, claim_epoch=old["claim_epoch"])
+    assert not broker.mark_running(tid, claim_epoch=old["claim_epoch"])
+    assert broker.mark_running(tid, claim_epoch=current["claim_epoch"])
+    assert broker.ack_failed(tid, "new", None, claim_epoch=current["claim_epoch"]) is False
+    assert broker.get_task(tid)["status"] == "dead"
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_lost_worker_skips_hooks_events_and_chain(any_app, fail):
+    from ferry import update_progress
+
+    app = any_app
+    broker = app.broker
+    seen = []
+    for event in ("task_succeeded", "task_retried", "task_dead", "task_progress"):
+        app.events.on(event, seen.append)
+
+    @app.task(max_retries=2, on_success=lambda *a: seen.append("ok"),
+              on_failure=lambda *a: seen.append("error"))
+    def first():
+        if not broker.get_task(tid)["attempts"]:
+            broker.requeue_stale_claims(-1)
+            broker.claim(["default"], "same")
+            broker.mark_running(tid)
+            update_progress(1)
+            if fail:
+                raise ValueError("too late")
+            return "late"
+        return "current"
+
+    @app.task
+    def follow(value):
+        return value
+
+    result = app.chain(first.s(), follow.s()).apply_async()
+    tid = broker.list_tasks()[0]["id"]
+    # Run the first claim without a competing poll loop during the handoff.
+    Worker(app, worker_id="same")._execute(broker.claim(["default"], "same"))
+    assert seen == []
+    assert len(broker.list_tasks()) == 1
+    assert broker.get_task(tid)["status"] == "running"
+    # Recover once more and let a real worker finish the chain exactly once.
+    assert broker.requeue_stale_claims(-1) == 1
+    assert Worker(app, worker_id="same", poll_interval=0.01).run_once() == 2
+    assert result.get(timeout=1) == "current"
+
+
 def test_retry_dead(any_app):
     app = any_app
     b = app.broker
