@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import time
 
-_TERMINAL = ("done", "failed", "dead", "revoked", "expired")
+_TERMINAL_FAILURES = ("failed", "dead", "revoked", "expired")
+_TERMINAL = ("done", *_TERMINAL_FAILURES)
 
 
 class TaskFailed(Exception):

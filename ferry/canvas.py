@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from .broker import resolve_expires
-from .results import AsyncResult
+from .results import _TERMINAL_FAILURES, AsyncResult
 from .serialization import dumps, loads
 
 
@@ -195,7 +195,12 @@ class ChainResult:
         return result
 
     def ready(self) -> bool:
-        return all(AsyncResult(self.broker, tid).ready() for tid in self.task_ids)
+        for tid in self.task_ids:
+            status = AsyncResult(self.broker, tid).status
+            if status != "done":
+                # Later links are enqueued only after this link succeeds.
+                return status in _TERMINAL_FAILURES
+        return True
 
     def successful(self) -> bool:
         return all(AsyncResult(self.broker, tid).successful() for tid in self.task_ids)
@@ -259,9 +264,8 @@ class Chord:
     """``app.chord([s1, s2], callback)``: run the header in parallel, then call
     ``callback`` once with the list of header results.
 
-    The callback fires when every header task *succeeds*. If a header task
-    dies, the chord stalls and the callback never runs (matching Celery's
-    default behavior).
+    The callback fires when every header task *succeeds*. A terminal header
+    failure makes the chord result ready and prevents the callback from running.
     """
 
     def __init__(self, app, header: list[Signature], body: Signature):
@@ -314,7 +318,10 @@ class ChordResult:
         )
 
     def ready(self) -> bool:
-        return AsyncResult(self.broker, self.body_id).ready()
+        return AsyncResult(self.broker, self.body_id).ready() or any(
+            AsyncResult(self.broker, tid).status in _TERMINAL_FAILURES
+            for tid in self.header_ids
+        )
 
     def successful(self) -> bool:
         return AsyncResult(self.broker, self.body_id).successful()
