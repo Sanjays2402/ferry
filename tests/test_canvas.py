@@ -4,8 +4,13 @@ import time
 
 import pytest
 
-from ferry import Ferry, TaskFailed
+from ferry import Ferry, TaskExpired, TaskFailed, TaskRevoked
 from ferry.worker import Worker
+
+
+@pytest.fixture()
+def app():
+    return Ferry("canvas", broker="sqlite:///:memory:")
 
 
 def drive_until(worker, result, timeout=15.0):
@@ -71,11 +76,15 @@ def test_chain_immutable_link_ignores_result(app, worker, tasks):
 
 def test_chain_stops_on_failure(app, worker, tasks):
     r = app.chain(tasks["boom"].s(1), tasks["double"].s()).apply_async()
+    assert not r.ready()
     drive_until(worker, app.AsyncResult(r.task_ids[0]))
-    with pytest.raises(TaskFailed):
-        r.get(timeout=10)
     # the second link was never enqueued
     assert app.broker.get_task(r.task_ids[1]) is None
+    assert r.ready()
+    assert not r.successful()
+    with pytest.raises(TaskFailed) as failed:
+        r.get(timeout=10)
+    assert failed.value.task_id == r.task_ids[0]
 
 
 def test_chain_empty_rejected(app):
@@ -146,16 +155,51 @@ def test_chord_header_failure_stalls_body(app, worker, tasks):
         [tasks["double"].s(1), tasks["boom"].s(2)],
         tasks["total"].s(),
     ).apply_async()
+    assert not r.ready()
     drive_until(worker, app.AsyncResult(r.header_ids[1]))
-    with pytest.raises(TaskFailed):
-        r.get(timeout=10)
     # body never ran: it was never even enqueued
     assert app.broker.get_task(r.body_id) is None
+    assert r.ready()
+    assert not r.successful()
+    with pytest.raises(TaskFailed) as failed:
+        r.get(timeout=10)
+    assert failed.value.task_id == r.header_ids[1]
 
 
 def test_chord_empty_header_rejected(app, tasks):
     with pytest.raises(ValueError):
         app.chord([], tasks["total"].s())
+
+
+@pytest.mark.parametrize("canvas_kind", ["chain", "chord"])
+@pytest.mark.parametrize(("finish", "error"), [
+    ("revoke", TaskRevoked),
+    ("expire_task", TaskExpired),
+])
+def test_canvas_ready_after_revocation_or_expiry(app, worker, tasks, canvas_kind, finish, error):
+    if canvas_kind == "chain":
+        r = app.chain(tasks["double"].s(1), tasks["double"].s()).apply_async()
+        stopped_id, skipped_id = r.task_ids
+    else:
+        r = app.chord(
+            [tasks["double"].s(1), tasks["double"].s(2)], tasks["total"].s(),
+        ).apply_async()
+        stopped_id, skipped_id = r.header_ids[1], r.body_id
+
+    assert not r.ready()
+    assert getattr(app.broker, finish)(stopped_id)
+    assert app.broker.get_task(skipped_id) is None
+    assert r.ready()
+    assert not r.successful()
+
+    if canvas_kind == "chord":
+        # The second header makes the chord ready while the first is still queued.
+        assert app.AsyncResult(r.header_ids[0]).status == "queued"
+        assert worker.run_once(timeout=1) == 1
+
+    with pytest.raises(error) as stopped:
+        r.get(timeout=0)
+    assert stopped.value.task_id == stopped_id
 
 
 # -- redis --------------------------------------------------------------------
